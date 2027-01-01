@@ -837,6 +837,7 @@ fn validate_map_header(map: &AppMap, strict: bool, errors: &mut Vec<ValidationIs
         });
     }
 
+    check_field_pii(&map.platform, "platform", errors);
     if let Some(app) = map.app.as_deref() {
         check_field_pii(app, "app", errors);
     }
@@ -961,6 +962,8 @@ fn validate_map_edges(
             });
         }
         check_field_pii(&edge.app, &format!("{base}.app"), errors);
+        check_field_pii(&edge.action.verb, &format!("{base}.action.verb"), errors);
+        check_field_pii(&edge.action.kind, &format!("{base}.action.kind"), errors);
         check_field_pii(&edge.action.value, &format!("{base}.action.value"), errors);
     }
 }
@@ -974,6 +977,12 @@ pub fn sanitize_app_map(map: &mut AppMap, drop_points: bool) -> SanitizeStats {
     if map.session_id.take().is_some() {
         stats.stripped_session_id = true;
     }
+    // Every serializable string field must be scrubbed, including metadata.
+    // Sanitized App Maps may be published, even when their input is malformed.
+    let (clean_platform, count) = redact_pii_and_secrets(&map.platform);
+    map.platform = clean_platform;
+    stats.redactions += count;
+
     if let Some(app) = &mut map.app {
         let (clean, count) = redact_pii_and_secrets(app);
         *app = clean;
@@ -1085,13 +1094,15 @@ where
         }
         let (clean_app, c0) = redact_pii_and_secrets(&edge.app);
         let (clean_val, c1) = redact_pii_and_secrets(&edge.action.value);
-        stats.redactions += c0 + c1;
+        let (clean_verb, c2) = redact_pii_and_secrets(&edge.action.verb);
+        let (clean_kind, c3) = redact_pii_and_secrets(&edge.action.kind);
+        stats.redactions += c0 + c1 + c2 + c3;
 
         let dedup_key = (
             new_from.clone(),
             clean_app.clone(),
-            edge.action.verb.clone(),
-            edge.action.kind.clone(),
+            clean_verb.clone(),
+            clean_kind.clone(),
             clean_val.clone(),
             new_to.clone(),
         );
@@ -1104,8 +1115,8 @@ where
                 from: new_from,
                 app: clean_app,
                 action: AppMapAction {
-                    verb: edge.action.verb,
-                    kind: edge.action.kind,
+                    verb: clean_verb,
+                    kind: clean_kind,
                     value: clean_val,
                 },
                 to: new_to,
@@ -4725,6 +4736,148 @@ mod tests {
             report.valid,
             "chrome:v1 strict validation failed: {:?}",
             report.errors
+        );
+    }
+
+    #[test]
+    fn app_map_strict_validation_rejects_private_data_in_action_verb() {
+        use crate::map::{
+            app_map_key, sanitize_app_map, validate_app_map, AppMap, AppMapAction, AppMapEdge,
+            AppMapScreen,
+        };
+
+        let app = "com.example.synthetic";
+        let first_key = app_map_key(app, "First", "chrome:v1|first");
+        let second_key = app_map_key(app, "Second", "chrome:v1|second");
+        let mut map = AppMap {
+            schema_version: 1,
+            app: Some(app.into()),
+            platform: "android".into(),
+            sanitized: true,
+            session_id: None,
+            screens: vec![
+                AppMapScreen {
+                    key: first_key.clone(),
+                    app: app.into(),
+                    title: "First".into(),
+                    layout: "chrome:v1|first".into(),
+                    controls: vec!["Continue".into()],
+                },
+                AppMapScreen {
+                    key: second_key.clone(),
+                    app: app.into(),
+                    title: "Second".into(),
+                    layout: "chrome:v1|second".into(),
+                    controls: vec!["Back".into()],
+                },
+            ],
+            edges: vec![AppMapEdge {
+                from: first_key,
+                to: second_key,
+                app: app.into(),
+                action: AppMapAction {
+                    verb: "tap qa+synthetic@example.com".into(),
+                    kind: "label".into(),
+                    value: "Continue".into(),
+                },
+                count: 1,
+            }],
+        };
+
+        let before = validate_app_map(&map, true);
+        assert!(
+            before
+                .errors
+                .iter()
+                .any(|issue| { issue.code == "pii_email" && issue.path == "edges[0].action.verb" }),
+            "strict validator must reject PII in action verb: {:?}",
+            before.errors
+        );
+
+        let stats = sanitize_app_map(&mut map, true);
+        assert_eq!(stats.redactions, 1, "one synthetic email was scrubbed");
+        assert_eq!(map.edges[0].action.verb, "tap [redacted-email]");
+        assert!(!serde_json::to_string(&map)
+            .unwrap()
+            .contains("qa+synthetic@example.com"));
+
+        let after = validate_app_map(&map, true);
+        assert!(
+            after.valid,
+            "sanitized map should validate: {:?}",
+            after.errors
+        );
+    }
+
+    #[test]
+    fn app_map_sanitize_scrubs_noncanonical_metadata_without_false_validity() {
+        use crate::map::{
+            app_map_key, sanitize_app_map, validate_app_map, AppMap, AppMapAction, AppMapEdge,
+            AppMapScreen,
+        };
+
+        let app = "com.example.synthetic";
+        let first_key = app_map_key(app, "First", "chrome:v1|first");
+        let second_key = app_map_key(app, "Second", "chrome:v1|second");
+        let mut map = AppMap {
+            schema_version: 1,
+            app: Some(app.into()),
+            platform: "android qa+platform@example.com".into(),
+            sanitized: true,
+            session_id: None,
+            screens: vec![
+                AppMapScreen {
+                    key: first_key.clone(),
+                    app: app.into(),
+                    title: "First".into(),
+                    layout: "chrome:v1|first".into(),
+                    controls: vec!["Next".into()],
+                },
+                AppMapScreen {
+                    key: second_key.clone(),
+                    app: app.into(),
+                    title: "Second".into(),
+                    layout: "chrome:v1|second".into(),
+                    controls: vec!["Back".into()],
+                },
+            ],
+            edges: vec![AppMapEdge {
+                from: first_key,
+                to: second_key,
+                app: app.into(),
+                action: AppMapAction {
+                    verb: "tap".into(),
+                    kind: "label qa+kind@example.com".into(),
+                    value: "Next".into(),
+                },
+                count: 1,
+            }],
+        };
+        let before = validate_app_map(&map, true);
+        assert!(
+            before
+                .errors
+                .iter()
+                .any(|issue| issue.path == "platform" && issue.code == "pii_email"),
+            "validator must also detect PII in platform metadata"
+        );
+        assert!(
+            before
+                .errors
+                .iter()
+                .any(|issue| issue.path == "edges[0].action.kind" && issue.code == "pii_email"),
+            "validator must detect PII in action kind metadata"
+        );
+        let stats = sanitize_app_map(&mut map, true);
+        assert_eq!(stats.redactions, 2);
+        let json = serde_json::to_string(&map).unwrap();
+        assert!(!json.contains("qa+platform@example.com"));
+        assert!(!json.contains("qa+kind@example.com"));
+        assert!(map.sanitized);
+        let after = validate_app_map(&map, true);
+        assert!(
+            !after.valid,
+            "redaction is not a license to treat noncanonical metadata as valid"
         );
     }
 }
