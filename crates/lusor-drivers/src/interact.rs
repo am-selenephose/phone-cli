@@ -146,14 +146,13 @@ impl InteractElement {
         let cx = js_round_midpoint(i64::from(x), i64::from(x) + i64::from(w));
         let cy = js_round_midpoint(i64::from(y), i64::from(y) + i64::from(h));
         if let Some(size) = screen {
-            // A reported screen has pixels [0, width) x [0, height).
-            // Reject malformed geometry and midpoints on or beyond its edge.
-            if size.width == 0
-                || size.height == 0
-                || cx < 0
-                || cy < 0
-                || cx >= i64::from(size.width)
-                || cy >= i64::from(size.height)
+            // Zero-sized geometry means size unavailable, matching the
+            // TypeScript InteractEngine's existing fallback behavior.
+            // For known positive dimensions, pixel coordinates are exclusive
+            // at the right and bottom edge even after midpoint rounding.
+            if size.width > 0
+                && size.height > 0
+                && (cx < 0 || cy < 0 || cx >= i64::from(size.width) || cy >= i64::from(size.height))
             {
                 return None;
             }
@@ -2917,7 +2916,7 @@ mod tests {
     }
 
     #[test]
-    fn frame_center_rejects_nonpositive_known_screen_geometry() {
+    fn frame_center_preserves_unknown_size_fallback() {
         let button = sample_el(
             "Submit",
             None,
@@ -2925,8 +2924,14 @@ mod tests {
             "android.widget.Button",
             [10, 20, 30, 40],
         );
-        assert_eq!(button.frame_center(Some(ScreenSize::new(0, 100))), None);
-        assert_eq!(button.frame_center(Some(ScreenSize::new(100, 0))), None);
+        assert_eq!(
+            button.frame_center(Some(ScreenSize::new(0, 100))),
+            Some(Point { x: 25, y: 40 })
+        );
+        assert_eq!(
+            button.frame_center(Some(ScreenSize::new(100, 0))),
+            Some(Point { x: 25, y: 40 })
+        );
         assert_eq!(button.frame_center(None), Some(Point { x: 25, y: 40 }));
     }
 
